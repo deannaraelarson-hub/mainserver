@@ -1,4 +1,4 @@
-﻿const http = require('http');
+const http = require('http');
 const WebSocket = require('ws');
 const { v4: uuidv4 } = require('uuid');
 const { createClient } = require('@libsql/client');
@@ -2924,9 +2924,103 @@ const reportChannel = (eventName, extra = {}) => {
         reportChannel('DATA_CHANNEL_OPEN');
     };
 
-    channel.onclose = () => {
-        reportChannel('DATA_CHANNEL_CLOSED');
+ // ==========================================
+// DATA CHANNEL CLOSE DIAGNOSTICS
+// ==========================================
+
+let adminChannelCloseCall = null;
+let adminPeerCloseCall = null;
+
+// Detect an explicit local DataChannel.close() call.
+try {
+    const originalChannelClose = channel.close.bind(channel);
+
+    channel.close = (...args) => {
+        adminChannelCloseCall = {
+            timestamp: new Date().toISOString(),
+            stack: new Error('Local channel.close() call').stack
+        };
+
+        reportChannel('DATA_CHANNEL_CLOSE_CALLED_LOCALLY', {
+            ...adminChannelCloseCall
+        });
+
+        return originalChannelClose(...args);
     };
+} catch (error) {
+    reportChannel('CHANNEL_CLOSE_INSTRUMENTATION_FAILED', {
+        error: error.message
+    });
+}
+
+// Detect an explicit local PeerConnection.close() call.
+try {
+    const originalPeerClose = pc.close.bind(pc);
+
+    pc.close = (...args) => {
+        adminPeerCloseCall = {
+            timestamp: new Date().toISOString(),
+            stack: new Error('Local pc.close() call').stack
+        };
+
+        reportChannel('PEER_CONNECTION_CLOSE_CALLED_LOCALLY', {
+            ...adminPeerCloseCall
+        });
+
+        return originalPeerClose(...args);
+    };
+} catch (error) {
+    reportChannel('PEER_CLOSE_INSTRUMENTATION_FAILED', {
+        error: error.message
+    });
+}
+
+// Record the complete state when the channel closes.
+channel.onclose = (event) => {
+
+    let closeAssessment = 'REMOTE_PEER_OR_UNDERLYING_TRANSPORT';
+
+    if (adminChannelCloseCall) {
+        closeAssessment = 'LOCAL_CHANNEL_CLOSE_CALL';
+    } else if (adminPeerCloseCall) {
+        closeAssessment = 'LOCAL_PEER_CONNECTION_CLOSE_CALL';
+    }
+
+    reportChannel('DATA_CHANNEL_CLOSED', {
+
+        closeAssessment,
+
+        localChannelCloseCall: adminChannelCloseCall,
+        localPeerCloseCall: adminPeerCloseCall,
+
+        closeEventType: event?.type || null,
+        closeEventTrusted: event?.isTrusted ?? null,
+
+        channelLabel: channel.label,
+        channelId: channel.id,
+        channelProtocol: channel.protocol,
+        channelState: channel.readyState,
+        bufferedAmount: channel.bufferedAmount,
+
+        peerConnectionState: pc.connectionState,
+        iceConnectionState: pc.iceConnectionState,
+        signalingState: pc.signalingState,
+
+        sctpTransportState: pc.sctp?.transport?.state || 'unavailable',
+
+        websocketState: ws.readyState,
+
+        pageVisibility: typeof document !== 'undefined'
+            ? document.visibilityState
+            : 'unavailable',
+
+        browserOnline: typeof navigator !== 'undefined'
+            ? navigator.onLine
+            : 'unavailable',
+
+        timestamp: new Date().toISOString()
+    });
+};
 
     channel.onerror = (error) => {
         reportChannel('DATA_CHANNEL_ERROR', {
