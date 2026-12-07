@@ -4,8 +4,9 @@ const { v4: uuidv4 } = require('uuid');
 const { createClient } = require('@libsql/client');
 const fs = require('fs');
 const os = require('os');
-   
-                               
+
+// =====================================================
+
 // =====================================================
 // TURSO DATABASE SETUP - VERCEL OPTIMIZED
 // PRODUCTION RESILIENT CONNECTION MANAGEMENT
@@ -924,105 +925,76 @@ function relayWebRTCMessage(target, payload, description) {
 // =====================================================
 // ADMIN JOIN REQUEST
 // =====================================================
+// MULTI-ADMIN VIEWER SESSIONS + CONTROLLER OWNERSHIP
+// =====================================================
 
 if (data.type === 'join' || data.type === 'request_join') {
-
-    if (!ws.isAdmin) {
-        logDB('[JOIN ERROR] Non-administrator attempted to join an agent.');
-        return;
-    }
+    if (!ws.isAdmin) return;
 
     const targetId = String(data.targetId || '').trim();
-
-    if (!targetId) {
-        logDB('[JOIN ERROR] Missing target agent ID.');
-        return;
-    }
+    if (!targetId) return;
 
     const targetWs = getConnectedAgent(targetId);
-
     if (!targetWs) {
-        logDB('[JOIN ERROR] Agent not connected: ' + targetId);
+        sendMessage(ws, {
+            type: 'join_rejected',
+            targetId,
+            reason: 'agent_not_connected'
+        });
         return;
     }
 
-        // SESSION OWNERSHIP LOCK
-    // Prevent another admin device from taking over this agent.
-
-    if (targetWs.adminId) {
-        const currentOwner = findAdminByConnectionId(targetWs.adminId);
-
-        if (currentOwner && currentOwner.id !== ws.id) {
-            logDB(
-                `[SESSION LOCK] JOIN BLOCKED: Agent ${targetId} already owned by admin ${currentOwner.id}. Requesting admin: ${ws.id}`
-            );
-
-            sendMessage(ws, {
-                type: 'join_rejected',
-                targetId: targetId,
-                reason: 'agent_already_in_session'
-            });
-
-            return;
-        }
-
-        if (currentOwner && currentOwner.id === ws.id) {
-            logDB(
-                `[SESSION LOCK] DUPLICATE JOIN BLOCKED: Agent ${targetId}, admin ${ws.id}, session ${targetWs.sessionId}`
-            );
-
-            sendMessage(ws, {
-                type: 'join_already_active',
-                targetId: targetId,
-                sessionId: targetWs.sessionId
-            });
-
-            return;
-        }
-
-        if (!currentOwner) {
-            logDB(
-                `[SESSION LOCK] Clearing stale owner for agent ${targetId}: ${targetWs.adminId}`
-            );
-
-            targetWs.adminId = null;
-            targetWs.sessionId = null;
-        }
+    if (!(targetWs.viewerSessions instanceof Map)) {
+        targetWs.viewerSessions = new Map();
     }
 
-    targetWs.adminId = ws.id;
-
-    targetWs.sessionId =
-        data.sessionId ||
-        data.requestId ||
-        `${ws.id}_${targetId}_${Date.now()}`;
-
-    logDB(
-        `[SESSION LOCK] SESSION CREATED: Agent ${targetId}, admin ${ws.id}, session ${targetWs.sessionId}`
+    const sessionId = String(
+        data.sessionId || `${ws.id}_${targetId}_${Date.now()}`
     );
 
-    logDB(
-        '[JOIN] Administrator ' + ws.id +
-        ' connected to agent ' + targetId
-    );
+    const existing = targetWs.viewerSessions.get(sessionId);
 
-    const joinMessage = {
-        type: 'join',
-        targetId: targetId,
-        sessionId: targetWs.sessionId
-    };
+    if (existing) {
+        if (existing.adminId === ws.id) {
+            sendMessage(ws, {
+                type: 'join_already_active',
+                targetId,
+                sessionId
+            });
+        } else {
+            sendMessage(ws, {
+                type: 'join_rejected',
+                targetId,
+                reason: 'session_id_in_use'
+            });
+        }
+        return;
+    }
+
+    targetWs.viewerSessions.set(sessionId, {
+        adminId: ws.id,
+        sessionId
+    });
+
+    // Keep legacy fields populated for any unrelated existing code.
+    if (!targetWs.adminId) {
+        targetWs.adminId = ws.id;
+        targetWs.sessionId = sessionId;
+    }
+
+    logDB(`[VIEWER JOIN] Agent ${targetId}, admin ${ws.id}, session ${sessionId}`);
 
     relayWebRTCMessage(
         targetWs,
-        joinMessage,
-        'JOIN forwarded to agent: ' + targetId
+        { type: 'join', targetId, sessionId },
+        `JOIN forwarded: ${targetId}, session ${sessionId}`
     );
 
     if (data.type === 'request_join') {
         await logUserEvent(
             targetId,
             'ADMIN_JOIN',
-            'Admin ' + ws.id + ' requested desktop access'
+            `Admin ${ws.id} requested desktop access`
         );
     }
 
@@ -1030,234 +1002,256 @@ if (data.type === 'join' || data.type === 'request_join') {
 }
 
 
-// =====================================================
-// AGENT JOIN ACKNOWLEDGEMENT
-// =====================================================
-
+// AGENT -> THE CORRECT ADMIN: JOIN ACK
 if (data.type === 'join_ack') {
+    if (ws.isAdmin || !ws.uniqueId) return;
 
-    if (ws.isAdmin || !ws.uniqueId) {
-        return;
-    }
-
-    const admin = findAdminByConnectionId(ws.adminId);
+    const sessionId = String(data.sessionId || '');
+    const viewer = ws.viewerSessions?.get(sessionId);
+    const admin = viewer
+        ? findAdminByConnectionId(viewer.adminId)
+        : null;
 
     if (!admin) {
-        logDB('[JOIN ERROR] Administrator unavailable for agent: ' + ws.uniqueId);
+        logDB(`[JOIN ACK] No matching viewer for ${ws.uniqueId}, session ${sessionId}`);
         return;
     }
 
-    relayWebRTCMessage(
-        admin,
-        {
-            ...data,
-            type: 'join_ack',
-            targetId: ws.uniqueId,
-            sessionId: ws.sessionId
-        },
-        'JOIN acknowledgement forwarded to administrator'
-    );
+    relayWebRTCMessage(admin, {
+        ...data,
+        type: 'join_ack',
+        targetId: ws.uniqueId,
+        sessionId
+    }, 'JOIN ACK routed to viewer');
 
     return;
 }
 
 
-// =====================================================
-// AGENT -> ADMINISTRATOR: SDP OFFER
-// =====================================================
-
+// AGENT -> THE CORRECT ADMIN: SDP OFFER
 if (data.type === 'offer') {
+    if (ws.isAdmin || !ws.uniqueId || !data.sdp) return;
 
-    if (ws.isAdmin || !ws.uniqueId) {
-        logDB('[WEBRTC ERROR] Invalid agent offer source.');
-        return;
-    }
-
-    const admin = findAdminByConnectionId(ws.adminId);
+    const sessionId = String(data.sessionId || '');
+    const viewer = ws.viewerSessions?.get(sessionId);
+    const admin = viewer
+        ? findAdminByConnectionId(viewer.adminId)
+        : null;
 
     if (!admin) {
-        logDB('[WEBRTC ERROR] No administrator assigned to agent: ' + ws.uniqueId);
+        logDB(`[OFFER] No matching viewer for ${ws.uniqueId}, session ${sessionId}`);
         return;
     }
 
-    if (!data.sdp) {
-        logDB('[WEBRTC ERROR] Agent offer has no SDP.');
-        return;
-    }
-
-    logDB('[WEBRTC] Agent SDP offer received: ' + ws.uniqueId);
-
-    relayWebRTCMessage(
-        admin,
-        {
-            type: 'offer',
-            sdp: data.sdp,
-            id: ws.uniqueId,
-            targetId: ws.uniqueId,
-            sessionId: ws.sessionId
-        },
-        'Agent offer forwarded to administrator'
-    );
+    relayWebRTCMessage(admin, {
+        type: 'offer',
+        sdp: data.sdp,
+        id: ws.uniqueId,
+        targetId: ws.uniqueId,
+        sessionId
+    }, 'Agent offer routed to viewer');
 
     return;
 }
 
 
-// =====================================================
-// ADMINISTRATOR -> AGENT: SDP ANSWER
-// =====================================================
-
+// ADMIN -> AGENT: SDP ANSWER
 if (data.type === 'answer') {
-
-    if (!ws.isAdmin) {
-        logDB('[WEBRTC ERROR] Unauthorized SDP answer source.');
-        return;
-    }
+    if (!ws.isAdmin) return;
 
     const targetId = String(data.targetId || '').trim();
-
-    if (!targetId || !data.sdp) {
-        logDB('[WEBRTC ERROR] Invalid administrator SDP answer.');
-        return;
-    }
-
+    const sessionId = String(data.sessionId || '');
     const targetWs = getConnectedAgent(targetId);
+    const viewer = targetWs?.viewerSessions?.get(sessionId);
 
-    if (!targetWs || targetWs.adminId !== ws.id) {
-        logDB('[WEBRTC ERROR] SDP answer destination unavailable or unauthorized: ' + targetId);
+    if (!targetWs || !viewer || viewer.adminId !== ws.id || !data.sdp) {
+        logDB(`[ANSWER] Rejected unauthorized or invalid answer: ${targetId}/${sessionId}`);
         return;
     }
 
-    logDB('[WEBRTC] Administrator SDP answer received for: ' + targetId);
-
-    relayWebRTCMessage(
-        targetWs,
-        {
-            type: 'answer',
-            sdp: data.sdp,
-            targetId: targetId,
-            sessionId: targetWs.sessionId
-        },
-        'Administrator SDP answer forwarded to agent'
-    );
+    relayWebRTCMessage(targetWs, {
+        type: 'answer',
+        targetId,
+        sessionId,
+        sdp: data.sdp
+    }, 'Admin answer routed to matching desktop peer');
 
     return;
 }
 
 
-// =====================================================
-// ICE CANDIDATES - BOTH DIRECTIONS
-// =====================================================
+// ICE CANDIDATES — BOTH DIRECTIONS
+if (data.type === 'candidate' || data.type === 'ice_candidate') {
+    if (!data.candidate) return;
 
-if (
-    data.type === 'candidate' ||
-    data.type === 'ice_candidate'
-) {
-
-    if (!data.candidate) {
-        logDB('[WEBRTC WARN] Empty ICE candidate received.');
-        return;
-    }
-
-    // AGENT -> ADMINISTRATOR
+    // AGENT -> ADMIN
     if (!ws.isAdmin) {
+        if (!ws.uniqueId) return;
 
-        if (!ws.uniqueId) {
-            logDB('[WEBRTC ERROR] ICE candidate from unidentified agent.');
-            return;
-        }
+        const sessionId = String(data.sessionId || '');
+        const viewer = ws.viewerSessions?.get(sessionId);
+        const admin = viewer
+            ? findAdminByConnectionId(viewer.adminId)
+            : null;
 
-        const admin = findAdminByConnectionId(ws.adminId);
+        if (!admin) return;
 
-        if (!admin) {
-            logDB('[WEBRTC WARN] Administrator unavailable for ICE candidate.');
-            return;
-        }
-
-        relayWebRTCMessage(
-            admin,
-            {
-                type: 'candidate',
-                candidate: data.candidate,
-                targetId: ws.uniqueId,
-                sessionId: ws.sessionId
-            },
-            'Agent ICE candidate forwarded to administrator'
-        );
+        relayWebRTCMessage(admin, {
+            type: 'candidate',
+            targetId: ws.uniqueId,
+            sessionId,
+            candidate: data.candidate
+        }, 'Agent ICE candidate routed to viewer');
 
         return;
     }
 
-
-    // ADMINISTRATOR -> AGENT
+    // ADMIN -> AGENT
     const targetId = String(data.targetId || '').trim();
-
-    if (!targetId) {
-        logDB('[WEBRTC ERROR] Administrator ICE candidate has no target ID.');
-        return;
-    }
-
+    const sessionId = String(data.sessionId || '');
     const targetWs = getConnectedAgent(targetId);
+    const viewer = targetWs?.viewerSessions?.get(sessionId);
 
-    if (!targetWs || targetWs.adminId !== ws.id) {
-        logDB('[WEBRTC ERROR] ICE candidate destination unavailable or unauthorized: ' + targetId);
+    if (!targetWs || !viewer || viewer.adminId !== ws.id) {
+        logDB(`[ICE] Rejected unauthorized candidate: ${targetId}/${sessionId}`);
         return;
     }
 
-    relayWebRTCMessage(
-        targetWs,
-        {
-            type: 'ice_candidate',
-            candidate: data.candidate,
-            targetId: targetId,
-            sessionId: targetWs.sessionId
-        },
-        'Administrator ICE candidate forwarded to agent'
-    );
+    relayWebRTCMessage(targetWs, {
+        type: 'ice_candidate',
+        targetId,
+        sessionId,
+        candidate: data.candidate
+    }, 'Admin ICE candidate routed to matching desktop peer');
 
     return;
 }
 
 
-
-
-// =====================================================
-// ADMINISTRATOR LEAVING
-// Preserve WebRTC transport when admin ends viewing.
-// =====================================================
-
-if (
-    data.type === 'leave' ||
-    data.type === 'leave_session'
-) {
-
-    if (!ws.isAdmin) {
-        logDB('[JOIN WARN] Leave command received from non-admin.');
-        return;
-    }
+// ADMIN REQUESTS OR TRANSFERS CONTROL
+if (data.type === 'request_control') {
+    if (!ws.isAdmin) return;
 
     const targetId = String(data.targetId || '').trim();
+    const sessionId = String(data.sessionId || '');
+    const targetWs = getConnectedAgent(targetId);
+    const viewer = targetWs?.viewerSessions?.get(sessionId);
 
-    if (!targetId) {
-        logDB('[JOIN ERROR] Leave command missing target ID.');
+    if (!targetWs || !viewer || viewer.adminId !== ws.id) {
+        sendMessage(ws, {
+            type: 'control_denied',
+            targetId,
+            sessionId,
+            reason: 'viewer_session_not_found'
+        });
         return;
     }
 
-    const targetWs = getConnectedAgent(targetId);
+    const previousController = targetWs.controllerSessionId || null;
+   if (
+    targetWs.controllerSessionId &&
+    targetWs.controllerSessionId !== sessionId
+) {
+    ws.send(JSON.stringify({
+        type: 'control_denied',
+        targetId,
+        sessionId,
+        controllerSessionId: targetWs.controllerSessionId,
+        reason: 'Another administrator already controls this session.'
+    }));
 
-    if (targetWs && targetWs.adminId === ws.id) {
+    return;
+}
 
-        logDB(
-            '[SESSION PAUSED] Administrator ended viewing; preserving WebRTC transport for agent: ' +
-            targetId
-        );
+targetWs.controllerSessionId = sessionId;
 
-        // Do NOT forward a leave command.
-        // Do NOT clear targetWs.adminId.
-        // Do NOT clear targetWs.sessionId.
-        // Preserve the existing WebRTC session.
+    const controlUpdate = {
+        type: 'control_changed',
+        targetId,
+        controllerSessionId: sessionId,
+        previousControllerSessionId: previousController
+    };
+
+    // Notify every connected viewer of the same agent.
+    for (const [viewerSessionId, viewerInfo] of targetWs.viewerSessions) {
+        const admin = findAdminByConnectionId(viewerInfo.adminId);
+        if (admin) {
+            sendMessage(admin, {
+                ...controlUpdate,
+                sessionId: viewerSessionId,
+                isController: viewerSessionId === sessionId
+            });
+        }
     }
 
+    // Tell the desktop which viewer is authorized to send input.
+    relayWebRTCMessage(
+        targetWs,
+        controlUpdate,
+        `Control granted to session ${sessionId}`
+    );
+
+    logDB(`[CONTROL] Agent ${targetId}: ${previousController || 'none'} -> ${sessionId}`);
+    return;
+}
+
+
+// ADMIN ENDS ONLY ITS OWN VIEWER SESSION
+if (data.type === 'leave' || data.type === 'leave_session') {
+    if (!ws.isAdmin) return;
+
+    const targetId = String(data.targetId || '').trim();
+    const sessionId = String(data.sessionId || '');
+    const targetWs = getConnectedAgent(targetId);
+    const viewer = targetWs?.viewerSessions?.get(sessionId);
+
+    if (!targetWs || !viewer || viewer.adminId !== ws.id) return;
+
+    targetWs.viewerSessions.delete(sessionId);
+
+    const wasController = targetWs.controllerSessionId === sessionId;
+
+    if (wasController) {
+        targetWs.controllerSessionId = null;
+    }
+
+    // Close only this admin's peer on the desktop.
+    relayWebRTCMessage(targetWs, {
+        type: 'leave',
+        targetId,
+        sessionId
+    }, `Viewer session ${sessionId} ended`);
+
+    // If the controller left, make control available again.
+    if (wasController) {
+        for (const [remainingId, remainingViewer] of targetWs.viewerSessions) {
+            const admin = findAdminByConnectionId(remainingViewer.adminId);
+            if (admin) {
+                sendMessage(admin, {
+                    type: 'control_changed',
+                    targetId,
+                    sessionId: remainingId,
+                    controllerSessionId: null,
+                    isController: false
+                });
+            }
+        }
+
+        relayWebRTCMessage(targetWs, {
+            type: 'control_changed',
+            targetId,
+            controllerSessionId: null
+        }, 'Controller left; control is available');
+    }
+
+    // Update legacy fields without assigning ownership to a viewer.
+    if (targetWs.adminId === ws.id) {
+        const next = targetWs.viewerSessions.values().next().value;
+        targetWs.adminId = next?.adminId || null;
+        targetWs.sessionId = next?.sessionId || null;
+    }
+
+    logDB(`[VIEWER LEAVE] Agent ${targetId}, admin ${ws.id}, session ${sessionId}`);
     return;
 }
 
@@ -1276,21 +1270,66 @@ ws.on('pong', () => {
 
 
 if (ws.isAdmin) {
-
     for (const client of wss.clients) {
+        if (client.isAdmin || !(client.viewerSessions instanceof Map)) {
+            continue;
+        }
 
-        if (
-            !client.isAdmin &&
-            client.adminId === ws.id
-        ) {
+        const removedSessions = [];
 
-            client.adminId = null;
-            client.sessionId = null;
+        for (const [sessionId, viewerInfo] of client.viewerSessions) {
+            if (viewerInfo.adminId === ws.id) {
+                removedSessions.push(sessionId);
+            }
+        }
+
+        for (const sessionId of removedSessions) {
+            client.viewerSessions.delete(sessionId);
+
+            relayWebRTCMessage(client, {
+                type: 'leave',
+                targetId: client.uniqueId,
+                sessionId
+            }, `Disconnected administrator viewer ${sessionId} removed`);
+
+            if (client.controllerSessionId === sessionId) {
+                client.controllerSessionId = null;
+
+                for (const [remainingId, remainingViewer] of client.viewerSessions) {
+                    const remainingAdmin = findAdminByConnectionId(
+                        remainingViewer.adminId
+                    );
+
+                    if (remainingAdmin) {
+                        sendMessage(remainingAdmin, {
+                            type: 'control_changed',
+                            targetId: client.uniqueId,
+                            sessionId: remainingId,
+                            controllerSessionId: null,
+                            isController: false
+                        });
+                    }
+                }
+
+                relayWebRTCMessage(client, {
+                    type: 'control_changed',
+                    targetId: client.uniqueId,
+                    controllerSessionId: null
+                }, 'Disconnected controller released');
+            }
 
             logDB(
-                '[WEBRTC] Administrator disconnected from agent: ' +
-                client.uniqueId
+                '[WEBRTC] Removed disconnected administrator session: ' +
+                client.uniqueId + ' / ' + sessionId
             );
+        }
+
+        // Update legacy fields without transferring control.
+        if (client.adminId === ws.id || removedSessions.length > 0) {
+            const nextViewer = client.viewerSessions.values().next().value;
+
+            client.adminId = nextViewer?.adminId || null;
+            client.sessionId = nextViewer?.sessionId || null;
         }
     }
 }
@@ -2171,9 +2210,9 @@ const adminHTML = `
  <a href="#" class="nav-item"><i class="fa-solid fa-gear"></i> Settings</a>
  </div>
  <div class="build-btn-container">
- <button class="build-btn" onclick="openNewSession()">
- <i class="fa-solid fa-plus"></i> New Session
- </button>
+<button class="build-btn" onclick="openNewSession()">
+<i class="fa-solid fa-hand-pointer"></i> Take Control
+</button>
  </div>
  </aside>
 
@@ -2263,6 +2302,13 @@ const adminHTML = `
                 <button class="tool-btn" title="Screenshot" onclick="takeScreenshot()">
                     <i class="fa-solid fa-camera"></i>
                 </button>
+                <button
+    class="tool-btn"
+    id="takeControlButton"
+    onclick="requestControl(event)"
+>
+    <i class="fa-solid fa-hand-pointer"></i> Take Control
+</button>
                 <button class="tool-btn end-session" onclick="closeSession(event)">
                     <i class="fa-solid fa-power-off"></i> End Session
                 </button>
@@ -2499,12 +2545,27 @@ ws.onmessage = async (event) => {
                 logAdmin('User list initialized:', Object.keys(users).length);
                 break;
 
-                case 'join_ack':
-    logAdmin(
-        'Agent acknowledged JOIN:',
-        data.targetId || data.id || 'Unknown agent'
-    );
+                case 'join_ack': {
+    const targetId = data.targetId || data.id;
+    const session = sessions[targetId];
+
+    if (!session || !data.sessionId) {
+        logAdmin('[JOIN ACK] Missing session or sessionId:', {
+            targetId,
+            sessionId: data.sessionId
+        });
+        break;
+    }
+
+    session.sessionId = String(data.sessionId);
+
+    logAdmin('[JOIN ACK] Session ID stored:', {
+        targetId,
+        sessionId: session.sessionId
+    });
+
     break;
+}
 
             case 'user_update': {
                 const id = data.id;
@@ -2697,6 +2758,7 @@ function renderUsers() {
 // ==========================================
 
 function openNewSession(targetId = null) {
+
     if (!targetId) return;
 
     if (ws.readyState !== WebSocket.OPEN) {
@@ -2898,8 +2960,11 @@ pc.onsignalingstatechange = () => {
         sendAdminMessage({
             type: 'candidate',
             targetId,
+            sessionId: session.sessionId,
             candidate: event.candidate
+
         });
+
     };
 
     pc.ondatachannel = (event) => {
@@ -3060,12 +3125,14 @@ async function handleRemoteOffer(data) {
     const targetId = data.targetId || data.id;
     const offer = data.sdp || data.offer;
 
+     const session = sessions[targetId];
+
     if (!targetId || !offer) {
         logAdmin('Invalid offer received:', data);
         return;
     }
 
-    const session = sessions[targetId];
+   
 
     if (!session || !session.pc) {
         logAdmin('Offer received without active session:', targetId);
@@ -3073,6 +3140,20 @@ async function handleRemoteOffer(data) {
     }
 
     const pc = session.pc;
+   
+
+if (
+    !session ||
+    !session.pc ||
+    session.sessionId !== String(data.sessionId || '')
+) {
+    logAdmin('Offer does not match this viewer session:', {
+        targetId,
+        receivedSessionId: data.sessionId,
+        expectedSessionId: session?.sessionId
+    });
+    return;
+}
 
     try {
         logAdmin('Received offer from agent:', targetId);
@@ -3100,6 +3181,7 @@ async function handleRemoteOffer(data) {
         sendAdminMessage({
             type: 'answer',
             targetId,
+            sessionId: session.sessionId,
             sdp: pc.localDescription
         });
 
@@ -3122,12 +3204,15 @@ async function handleRemoteCandidate(data) {
 
     if (!targetId || !data.candidate) return;
 
-    const session = sessions[targetId];
+   const session = sessions[targetId];
 
-    if (!session || !session.pc) {
-        logAdmin('ICE candidate received without active session:', targetId);
-        return;
-    }
+if (
+    !session ||
+    !session.pc ||
+    session.sessionId !== String(data.sessionId || '')
+) {
+    return;
+}
 
     const pc = session.pc;
 
@@ -3269,28 +3354,42 @@ function showSessionError(message) {
 // ==========================================
 
 function closeSession(event) {
-    const targetId = activeTargetId;
+    if (event) event.stopPropagation();
 
-    console.log('[SESSION END] Deactivating admin view; preserving WebRTC transport.', {
-        targetId,
-        channelState: sessions[targetId]?.channel?.readyState,
-        peerState: sessions[targetId]?.pc?.connectionState
-    });
+    const targetId = activeTargetId;
+    const session = targetId ? sessions[targetId] : null;
+
+    if (session) {
+        // Tell the server to remove only this admin's viewer session.
+        sendAdminMessage({
+            type: 'leave',
+            targetId,
+            sessionId: session.sessionId
+        });
+
+        try {
+            if (session.channel && session.channel.readyState !== 'closed') {
+                session.channel.close();
+            }
+        } catch (error) {
+            console.error('[SESSION END] DataChannel close failed:', error);
+        }
+
+        try {
+            if (session.pc) session.pc.close();
+        } catch (error) {
+            console.error('[SESSION END] Peer close failed:', error);
+        }
+
+        delete sessions[targetId];
+    }
 
     if (targetId && users[targetId]) {
         users[targetId].sessionActive = false;
     }
 
     const modal = document.getElementById('sessionModal');
-
-    if (modal) {
-        modal.classList.remove('active');
-    }
-
-    // Do NOT close the DataChannel.
-    // Do NOT close the PeerConnection.
-    // Do NOT delete sessions[targetId].
-    // Do NOT clear the WebRTC transport.
+    if (modal) modal.classList.remove('active');
 
     activeTargetId = null;
     frameReceived = false;
@@ -3307,18 +3406,31 @@ function closeSession(event) {
         const heading = connectingState.querySelector('h2');
         const paragraph = connectingState.querySelector('p');
 
-        if (heading) heading.textContent = 'Session Paused';
-        if (paragraph) paragraph.textContent = 'Reconnect to resume viewing.';
+        if (heading) heading.textContent = 'Session Ended';
+        if (paragraph) paragraph.textContent = 'The remote viewing session has ended.';
     }
 
-    if (sessionTitle) {
-        sessionTitle.classList.remove('connected');
+    renderUsers();
+}
+
+function requestControl(event) {
+    if (event) event.stopPropagation();
+
+    const targetId = activeTargetId;
+    const session = targetId ? sessions[targetId] : null;
+
+    if (!session || ws.readyState !== WebSocket.OPEN) {
+        logAdmin('Cannot request control: no active viewer session.');
+        return;
     }
 
-    if (cursorOverlay) {
-        cursorOverlay.style.display = 'none';
-    }
-     renderUsers();
+    sendAdminMessage({
+        type: 'request_control',
+        targetId,
+        sessionId: session.sessionId
+    });
+
+    logAdmin('Control requested for:', targetId);
 }
 
 // ==========================================
