@@ -984,11 +984,12 @@ if (!wasPreviouslyOnline) {
  for (const client of wss.clients) {
  if (client.readyState === WebSocket.OPEN && client.isAdmin) {
  sendMessage(client, {
- type: 'user_update',
- id: uniqueId,
- info: data,
- lastSeen: now,
- });
+    type: 'user_update',
+    id: uniqueId,
+    status: 'Online',
+    info: data,
+    lastSeen: now
+});
  }
  }
  }
@@ -3057,9 +3058,14 @@ ws.onmessage = async (event) => {
                     };
                 }
 
-                users[id].status = 'Online';
-                users[id].info = data.info || {};
-                users[id].lastSeen = data.lastSeen || Date.now();
+                // Respect the actual status supplied by the server.
+users[id].status =
+    data.status ||
+    data.info?.status ||
+    'Online';
+
+users[id].info = data.info || users[id].info || {};
+users[id].lastSeen = data.lastSeen || Date.now();
 
                 users[id].serialNumber =
                     data.info?.serialNumber || users[id].serialNumber;
@@ -3075,13 +3081,13 @@ ws.onmessage = async (event) => {
             }
 
             case 'heartbeat':
-                if (users[data.id]) {
-                    users[data.id].lastSeen = data.lastSeen || Date.now();
-                    users[data.id].status = 'Online';
-                    renderUsers();
-                }
-                break;
-
+    if (users[data.id]) {
+        // Heartbeat updates Last Seen only.
+        // Connection status is controlled by server status events.
+        users[data.id].lastSeen = data.lastSeen || Date.now();
+        renderUsers();
+    }
+    break;
             case 'refresh_users':
                 sendAdminMessage({
                     type: 'register_admin'
