@@ -4,7 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const { createClient } = require('@libsql/client');
 const fs = require('fs');
 const os = require('os');
-  
+
 // =====================================================
 
 // =====================================================
@@ -53,6 +53,105 @@ const DB_RETRY_JITTER = 1500;
 // =====================================================
 // DATABASE ERROR LOGGING
 // =====================================================
+
+
+// ==========================================
+// TELEGRAM SERVER NOTIFICATIONS
+// ==========================================
+
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_CHAT_IDS = (process.env.TELEGRAM_CHAT_IDS || '')
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean);
+
+const activeNotificationTimers = new Map();
+
+// ==========================================
+// AGENT RECONNECT AND SESSION PRESERVATION
+// ==========================================
+
+const agentDisconnectTimers = new Map();
+const agentSessionState = new Map();
+
+const AGENT_RECONNECT_GRACE_MS = 60000;
+
+async function sendTelegramNotification(message) {
+
+    if (!TELEGRAM_BOT_TOKEN || TELEGRAM_CHAT_IDS.length === 0) {
+        return;
+    }
+
+    const url =
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+
+    await Promise.allSettled(
+        TELEGRAM_CHAT_IDS.map(async chatId => {
+
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    chat_id: chatId,
+                    text: message
+                })
+            });
+
+            if (!response.ok) {
+                console.error(
+                    '[TELEGRAM] Notification failed. HTTP:',
+                    response.status
+                );
+            }
+        })
+    );
+}
+
+function notifyDesktopOnline(uniqueId, displayName) {
+    sendTelegramNotification(
+        `🟢 ${displayName || uniqueId} is online.`
+    ).catch(err => console.error('[TELEGRAM] Error:', err));
+}
+
+function startFiveMinuteActiveNotification(uniqueId, displayName) {
+
+    if (activeNotificationTimers.has(uniqueId)) return;
+
+    const timer = setTimeout(() => {
+
+        activeNotificationTimers.delete(uniqueId);
+
+        if (
+            memoryUsers[uniqueId] &&
+            memoryUsers[uniqueId].status === 'Online' &&
+            isAgentConnected(uniqueId)
+        ) {
+            sendTelegramNotification(
+                `⏱️ ${displayName || uniqueId} has been online for more than 5 minutes.`
+            ).catch(err => console.error('[TELEGRAM] Error:', err));
+        }
+
+    }, 5 * 60 * 1000);
+
+    activeNotificationTimers.set(uniqueId, timer);
+}
+
+function stopFiveMinuteActiveNotification(uniqueId) {
+
+    const timer = activeNotificationTimers.get(uniqueId);
+
+    if (timer) clearTimeout(timer);
+
+    activeNotificationTimers.delete(uniqueId);
+}
+function notifyControlAcquired(adminName, targetName) {
+
+    sendTelegramNotification(
+        `🎮 ${adminName} took control of ${targetName}.`
+    ).catch(err => console.error('[TELEGRAM] Error:', err));
+}
 
 function logDBError(context, error) {
  console.error(`[DB] ${context}:`, {
@@ -609,12 +708,18 @@ function findAgentByUniqueID(uniqueId) {
 }
 
 function isAgentConnected(uniqueId, excludedClient = null) {
- for (const client of wss.clients) {
- if (client !== excludedClient && !client.isAdmin && client.uniqueId === uniqueId && client.readyState === WebSocket.OPEN) {
- return true;
- }
- }
- return false;
+    for (const client of wss.clients) {
+        if (
+            client !== excludedClient &&
+            !client.isAdmin &&
+            client.uniqueId === uniqueId &&
+            client.readyState === WebSocket.OPEN
+        ) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 // =====================================================
@@ -709,6 +814,64 @@ ws.on('message', async (msgRaw) => {
  return;
  }
 
+// ==========================================
+// RESTORE AGENT STATE AFTER RECONNECT
+// ==========================================
+
+// Cancel pending Offline transition.
+const pendingDisconnect = agentDisconnectTimers.get(uniqueId);
+
+if (pendingDisconnect) {
+    clearTimeout(pendingDisconnect);
+    agentDisconnectTimers.delete(uniqueId);
+}
+
+// Preserve previous status before updating memory.
+const previousMemoryStatus =
+    memoryUsers[uniqueId]?.status || null;
+
+// Recover sessions from a previous connection.
+let restoredState = agentSessionState.get(uniqueId);
+
+if (!restoredState) {
+    for (const oldAgent of wss.clients) {
+        if (
+            oldAgent !== ws &&
+            !oldAgent.isAdmin &&
+            oldAgent.uniqueId === uniqueId
+        ) {
+            restoredState = {
+                viewerSessions: oldAgent.viewerSessions,
+                controllerSessionId: oldAgent.controllerSessionId,
+                adminId: oldAgent.adminId,
+                sessionId: oldAgent.sessionId
+            };
+
+            break;
+        }
+    }
+}
+
+if (restoredState) {
+    ws.viewerSessions =
+        restoredState.viewerSessions instanceof Map
+            ? restoredState.viewerSessions
+            : new Map();
+
+    ws.controllerSessionId =
+        restoredState.controllerSessionId || null;
+
+    ws.adminId = restoredState.adminId || null;
+    ws.sessionId = restoredState.sessionId || null;
+
+    agentSessionState.delete(uniqueId);
+
+    logDB(
+        `[AGENT] Restored ${ws.viewerSessions.size} viewer sessions for ${uniqueId}`
+    );
+} else if (!(ws.viewerSessions instanceof Map)) {
+    ws.viewerSessions = new Map();
+}
  ws.uniqueId = uniqueId;
  const now = Date.now();
 
@@ -727,6 +890,10 @@ ws.on('message', async (msgRaw) => {
 
  if (dbClient && dbReady) {
  const existingUser = await queryOne('SELECT * FROM users WHERE id = ?', [uniqueId]);
+
+ const wasPreviouslyOnline = existingUser
+    ? String(existingUser.status || '').toLowerCase() === 'online'
+    : String(previousMemoryStatus || '').toLowerCase() === 'online';
 
  const client = await getDB();
 
@@ -784,6 +951,26 @@ ws.on('message', async (msgRaw) => {
  });
 
  logDB(`[AGENT] ðŸ”„ REJOIN: ${uniqueId} (${data.os || 'unknown'})`);
+
+ // ==========================================
+// TELEGRAM: GENUINE ONLINE TRANSITION
+// ==========================================
+
+if (!wasPreviouslyOnline) {
+    const displayName =
+        data.user ||
+        memoryUsers[uniqueId]?.user ||
+        uniqueId;
+
+    notifyDesktopOnline(uniqueId, displayName);
+
+    startFiveMinuteActiveNotification(
+        uniqueId,
+        displayName
+    );
+
+    logDB(`[TELEGRAM] Online notification triggered: ${uniqueId}`);
+}
 
  await logUserEvent(
  uniqueId,
@@ -1171,6 +1358,24 @@ targetWs.controllerSessionId = sessionId;
         controllerSessionId: sessionId,
         previousControllerSessionId: previousController
     };
+    const adminName =
+    ws.adminName ||
+    ws.username ||
+    ws.name ||
+    ws.id ||
+    'Administrator';
+
+const targetName =
+    memoryUsers[targetId]?.user ||
+    targetId;
+
+if (previousController !== sessionId) {
+    notifyControlAcquired(adminName, targetName);
+
+    logDB(
+        `[TELEGRAM] Control notification: ${adminName} -> ${targetName}`
+    );
+}
 
     // Notify every connected viewer of the same agent.
     for (const [viewerSessionId, viewerInfo] of targetWs.viewerSessions) {
@@ -1343,73 +1548,142 @@ logDB('[WS CLOSE DIAGNOSTIC] ' + JSON.stringify({
 }));
 
  logDB(`[-] Client Disconnected: ${ws.id}`);
+// ==========================================
+// AGENT DISCONNECT - RECONNECT GRACE PERIOD
+// ==========================================
 
- if (!ws.isAdmin && ws.uniqueId) {
- const uniqueId = ws.uniqueId;
+if (!ws.isAdmin && ws.uniqueId) {
 
+    const uniqueId = ws.uniqueId;
 
-if (!isAgentConnected(uniqueId, ws)) {
+    // Preserve viewer sessions and controller ownership.
+    agentSessionState.set(uniqueId, {
+        viewerSessions:
+            ws.viewerSessions instanceof Map
+                ? ws.viewerSessions
+                : new Map(),
 
-    const disconnectTime = Date.now();
+        controllerSessionId:
+            ws.controllerSessionId || null,
 
-    try {
-        const client = await getDB();
+        adminId: ws.adminId || null,
+        sessionId: ws.sessionId || null
+    });
 
-        // Do not overwrite a newer connection's heartbeat.
-        await client.execute({
-            sql: `
-                UPDATE users
-SET status = 'Offline'
-WHERE id = ?
-            `,
-            args: [uniqueId]
-        });
+    // Another connection may already have replaced this one.
+    if (isAgentConnected(uniqueId, ws)) {
+        logDB(
+            `[AGENT] Replacement connection already active: ${uniqueId}`
+        );
+    } else {
 
-        // Check whether a replacement connection arrived during the update.
-        if (isAgentConnected(uniqueId, ws)) {
+        // Replace any previous pending disconnect timer.
+        const existingTimer = agentDisconnectTimers.get(uniqueId);
 
-            const reconnectTime = Date.now();
-
-            memoryUsers[uniqueId] = {
-                ...(memoryUsers[uniqueId] || {}),
-                id: uniqueId,
-                status: 'Online',
-                last_seen: reconnectTime
-            };
-
-            await client.execute({
-                sql: `
-                    UPDATE users
-                    SET status = 'Online', last_seen = ?
-                    WHERE id = ?
-                `,
-                args: [reconnectTime, uniqueId]
-            });
-
-            logDB(`[AGENT] Reconnection protected: ${uniqueId}`);
-
-        } else {
-
-            if (memoryUsers[uniqueId]) {
-                memoryUsers[uniqueId].status = 'Offline';
-                memoryUsers[uniqueId].last_seen = disconnectTime;
-            }
-
-            logDB(`[AGENT] ðŸ”´ Offline: ${uniqueId}`);
-
-            await logUserEvent(
-                uniqueId,
-                'OFFLINE',
-                `Disconnected at ${new Date(disconnectTime).toISOString()}`
-            );
+        if (existingTimer) {
+            clearTimeout(existingTimer);
         }
 
-    } catch (error) {
-        logDB(`[DB ERR] Disconnect update: ${error.message}`);
+        logDB(
+            `[AGENT] Connection lost. Waiting ${AGENT_RECONNECT_GRACE_MS / 1000}s before Offline: ${uniqueId}`
+        );
+
+        const disconnectTimer = setTimeout(async () => {
+
+            agentDisconnectTimers.delete(uniqueId);
+
+            // A replacement connection arrived.
+            if (isAgentConnected(uniqueId)) {
+                logDB(
+                    `[AGENT] Reconnected within grace period: ${uniqueId}`
+                );
+                return;
+            }
+
+            const disconnectTime = Date.now();
+
+            try {
+
+                if (memoryUsers[uniqueId]) {
+                    memoryUsers[uniqueId].status = 'Offline';
+                    memoryUsers[uniqueId].last_seen = disconnectTime;
+                }
+
+                const client = await getDB();
+
+                await client.execute({
+                    sql: `
+                        UPDATE users
+                        SET status = 'Offline'
+                        WHERE id = ?
+                    `,
+                    args: [uniqueId]
+                });
+
+                // Recheck after the database operation.
+                if (isAgentConnected(uniqueId)) {
+
+                    const reconnectTime = Date.now();
+
+                    if (memoryUsers[uniqueId]) {
+                        memoryUsers[uniqueId].status = 'Online';
+                        memoryUsers[uniqueId].last_seen = reconnectTime;
+                    }
+
+                    await client.execute({
+                        sql: `
+                            UPDATE users
+                            SET status = 'Online', last_seen = ?
+                            WHERE id = ?
+                        `,
+                        args: [reconnectTime, uniqueId]
+                    });
+
+                    logDB(
+                        `[AGENT] Reconnection protected during Offline update: ${uniqueId}`
+                    );
+
+                    return;
+                }
+
+                // Genuine Offline transition.
+                stopFiveMinuteActiveNotification(uniqueId);
+
+                logDB(`[AGENT] Offline: ${uniqueId}`);
+
+                await logUserEvent(
+                    uniqueId,
+                    'OFFLINE',
+                    `Disconnected at ${new Date(disconnectTime).toISOString()}`
+                );
+
+                // Notify administrators.
+                broadcastToAdmins(ws, {
+                    type: 'user_update',
+                    id: uniqueId,
+                    status: 'Offline',
+                    lastSeen: disconnectTime
+                });
+
+                logDB(
+                    `[AGENT] Confirmed Offline after reconnect grace: ${uniqueId}`
+                );
+
+                // The grace period has expired. Discard the saved
+                // viewer state; a later connection starts fresh.
+                agentSessionState.delete(uniqueId);
+
+            } catch (error) {
+                logDB(
+                    `[AGENT] Offline transition error for ${uniqueId}: ${error.message}`
+                );
+            }
+
+        }, AGENT_RECONNECT_GRACE_MS);
+
+        agentDisconnectTimers.set(uniqueId, disconnectTimer);
     }
 }
-
- }
 
  broadcastToAdmins(ws, { type: 'refresh_users' });
  });
@@ -2390,6 +2664,209 @@ const adminHTML = `
         console.log("Keyboard input focused on remote session");
     }
 
+/* ==========================================
+   REMOTE MOUSE / TOUCH / KEYBOARD INPUT
+========================================== */
+
+screenCanvas.style.touchAction = 'none';
+screenCanvas.tabIndex = 0;
+
+function sendRemoteInput(action, values = {}) {
+    const targetId = activeTargetId;
+    const session = targetId ? sessions[targetId] : null;
+    const channel = session?.channel;
+
+    if (!channel || channel.readyState !== 'open') return;
+
+    if (channel.bufferedAmount > 65536) return;
+
+    try {
+        channel.send(JSON.stringify({
+            type: 'input',
+            action,
+            ...values
+        }));
+    } catch (error) {
+        logAdmin('[INPUT] Send failed:', error.message);
+    }
+}
+
+function getRemoteScreenCoordinates(event) {
+    const rect = screenCanvas.getBoundingClientRect();
+
+    const imageWidth = screenCanvas.width;
+    const imageHeight = screenCanvas.height;
+
+    if (!imageWidth || !imageHeight || !rect.width || !rect.height) {
+        return null;
+    }
+
+    // Calculate the actual image area using object-fit: contain.
+    const scale = Math.min(
+        rect.width / imageWidth,
+        rect.height / imageHeight
+    );
+
+    const displayedWidth = imageWidth * scale;
+    const displayedHeight = imageHeight * scale;
+
+    const offsetX = (rect.width - displayedWidth) / 2;
+    const offsetY = (rect.height - displayedHeight) / 2;
+
+    const localX = event.clientX - rect.left - offsetX;
+    const localY = event.clientY - rect.top - offsetY;
+
+    if (
+        localX < 0 || localY < 0 ||
+        localX > displayedWidth ||
+        localY > displayedHeight
+    ) return null;
+
+    return {
+        x: Math.round(localX / scale),
+        y: Math.round(localY / scale)
+    };
+}
+
+function remoteMouseButton(button) {
+    if (button === 0) return 'left';
+    if (button === 1) return 'middle';
+    if (button === 2) return 'right';
+    return null;
+}
+
+screenCanvas.addEventListener('contextmenu', event => {
+    event.preventDefault();
+});
+
+screenCanvas.addEventListener('pointerdown', event => {
+    event.preventDefault();
+
+    focusInput();
+
+    try {
+        screenCanvas.setPointerCapture(event.pointerId);
+    } catch (_) {}
+
+    const point = getRemoteScreenCoordinates(event);
+    if (!point) return;
+
+    sendRemoteInput('mouse_move', point);
+
+    const button = remoteMouseButton(event.button);
+
+    if (button) {
+        sendRemoteInput('mouse_down', { button });
+    }
+});
+
+screenCanvas.addEventListener('pointermove', event => {
+    const point = getRemoteScreenCoordinates(event);
+    if (!point) return;
+
+    sendRemoteInput('mouse_move', point);
+});
+
+function releaseRemotePointer(event) {
+    const button = remoteMouseButton(event.button);
+
+    if (button) {
+        sendRemoteInput('mouse_up', { button });
+    }
+}
+
+screenCanvas.addEventListener('pointerup', releaseRemotePointer);
+screenCanvas.addEventListener('pointercancel', () => {
+    sendRemoteInput('release_all');
+});
+
+screenCanvas.addEventListener('lostpointercapture', () => {
+    sendRemoteInput('release_all');
+});
+
+screenCanvas.addEventListener('wheel', event => {
+    event.preventDefault();
+
+    const delta = Math.max(
+        -1200,
+        Math.min(1200, Math.round(-event.deltaY))
+    );
+
+    if (delta) {
+        sendRemoteInput('mouse_wheel', { delta });
+    }
+}, { passive: false });
+
+function getRemoteVirtualKey(event) {
+    const code = event.code || '';
+
+    if (code.startsWith('Key')) {
+        return code.charCodeAt(3);
+    }
+
+    if (code.startsWith('Digit')) {
+        return code.charCodeAt(5);
+    }
+
+    if (code.startsWith('Numpad')) {
+        const digit = code.substring(6);
+        if (/^[0-9]$/.test(digit)) return 96 + Number(digit);
+    }
+
+    const keys = {
+        Space: 32,
+        Enter: 13,
+        Escape: 27,
+        Backspace: 8,
+        Tab: 9,
+        Delete: 46,
+        Insert: 45,
+        Home: 36,
+        End: 35,
+        PageUp: 33,
+        PageDown: 34,
+        ArrowLeft: 37,
+        ArrowUp: 38,
+        ArrowRight: 39,
+        ArrowDown: 40,
+        ShiftLeft: 16,
+        ShiftRight: 16,
+        ControlLeft: 17,
+        ControlRight: 17,
+        AltLeft: 18,
+        AltRight: 18,
+        CapsLock: 20,
+        F1: 112, F2: 113, F3: 114, F4: 115,
+        F5: 116, F6: 117, F7: 118, F8: 119,
+        F9: 120, F10: 121, F11: 122, F12: 123
+    };
+
+    return keys[code] || null;
+}
+
+screenCanvas.addEventListener('keydown', event => {
+    const vk = getRemoteVirtualKey(event);
+    if (!vk) return;
+
+    event.preventDefault();
+
+    sendRemoteInput('key_down', { vk });
+});
+
+screenCanvas.addEventListener('keyup', event => {
+    const vk = getRemoteVirtualKey(event);
+    if (!vk) return;
+
+    event.preventDefault();
+
+    sendRemoteInput('key_up', { vk });
+});
+
+window.addEventListener('blur', () => {
+    sendRemoteInput('release_all');
+});
+
+
     // --- SCREENSHOT LOGIC (CANVAS BASED) ---
     function takeScreenshot() {
         const canvas = document.getElementById('screenCanvas');
@@ -3092,15 +3569,22 @@ channel.onclose = (event) => {
         });
     };
 
-    channel.onmessage = async (message) => {
-        try {
-            await renderIncomingFrame(targetId, message.data);
-        } catch (error) {
-            reportChannel('FRAME_RENDER_ERROR', {
-                error: error?.message || String(error)
-            });
+  channel.onmessage = async (message) => {
+    try {
+        if (typeof message.data === 'string') {
+            const response = JSON.parse(message.data);
+            logAdmin('[WEBRTC] Received:', response.type);
+            return;
         }
-    };
+
+        await renderIncomingFrame(targetId, message.data);
+
+    } catch (error) {
+        reportChannel('FRAME_RENDER_ERROR', {
+            error: error?.message || String(error)
+        });
+    }
+};
 };
 
     pc.ontrack = (event) => {
