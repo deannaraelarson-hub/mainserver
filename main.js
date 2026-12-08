@@ -115,6 +115,12 @@ function notifyDesktopOnline(uniqueId, displayName) {
     ).catch(err => console.error('[TELEGRAM] Error:', err));
 }
 
+function notifyDesktopOffline(uniqueId, displayName) {
+    sendTelegramNotification(
+        `🔴 ${displayName || uniqueId} is offline.`
+    ).catch(err => console.error('[TELEGRAM] Error:', err));
+}
+
 function startFiveMinuteActiveNotification(uniqueId, displayName) {
 
     if (activeNotificationTimers.has(uniqueId)) return;
@@ -952,11 +958,22 @@ if (restoredState) {
 
  logDB(`[AGENT] ðŸ”„ REJOIN: ${uniqueId} (${data.os || 'unknown'})`);
 
- // ==========================================
-// TELEGRAM: GENUINE ONLINE TRANSITION
+
+
+ await logUserEvent(
+ uniqueId,
+ 'REJOIN',
+ `Reconnected from ${data.ip || remoteAddress}`
+ );
+ }
+
+// ==========================================
+// TELEGRAM: ONLINE TRANSITION
+// Handles both NEW users and returning users.
 // ==========================================
 
 if (!wasPreviouslyOnline) {
+
     const displayName =
         data.user ||
         memoryUsers[uniqueId]?.user ||
@@ -969,16 +986,10 @@ if (!wasPreviouslyOnline) {
         displayName
     );
 
-    logDB(`[TELEGRAM] Online notification triggered: ${uniqueId}`);
+    logDB(
+        `[TELEGRAM] Online notification triggered: ${uniqueId}`
+    );
 }
-
- await logUserEvent(
- uniqueId,
- 'REJOIN',
- `Reconnected from ${data.ip || remoteAddress}`
- );
- }
-
 
  // Notify all admins about this user update
  for (const client of wss.clients) {
@@ -1647,17 +1658,30 @@ if (!ws.isAdmin && ws.uniqueId) {
                     return;
                 }
 
-                // Genuine Offline transition.
-                stopFiveMinuteActiveNotification(uniqueId);
+               
+               // Genuine Offline transition.
+stopFiveMinuteActiveNotification(uniqueId);
 
-                logDB(`[AGENT] Offline: ${uniqueId}`);
+logDB(`[AGENT] Offline: ${uniqueId}`);
 
-                await logUserEvent(
-                    uniqueId,
-                    'OFFLINE',
-                    `Disconnected at ${new Date(disconnectTime).toISOString()}`
-                );
+// Telegram Offline notification.
+const offlineDisplayName =
+    memoryUsers[uniqueId]?.user || uniqueId;
 
+notifyDesktopOffline(
+    uniqueId,
+    offlineDisplayName
+);
+
+logDB(
+    `[TELEGRAM] Offline notification triggered: ${uniqueId}`
+);
+
+await logUserEvent(
+    uniqueId,
+    'OFFLINE',
+    `Disconnected at ${new Date(disconnectTime).toISOString()}`
+);
                 // Notify administrators.
                 broadcastToAdmins(ws, {
                     type: 'user_update',
