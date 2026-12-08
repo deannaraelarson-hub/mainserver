@@ -4,7 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const { createClient } = require('@libsql/client');
 const fs = require('fs');
 const os = require('os');
-   
+
 // =====================================================
 
 // =====================================================
@@ -2468,6 +2468,277 @@ const adminHTML = `
  ::-webkit-scrollbar-track { background: var(--bg-base); }
  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
  ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+
+
+/* ==========================================
+   SCREENCONNECT RESPONSIVE OVERRIDES
+========================================== */
+
+/* Keep desktop layout intact */
+.sidebar {
+    flex: 0 0 260px;
+    min-width: 260px;
+    height: 100vh;
+    overflow-y: auto;
+    transition: transform 0.28s ease;
+}
+
+.main-content {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.content-body {
+    min-width: 0;
+}
+
+/* Sidebar toggle button */
+.sidebar-toggle {
+    display: none;
+    width: 42px;
+    height: 42px;
+    flex: 0 0 42px;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-surface);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 18px;
+    cursor: pointer;
+}
+
+/* Backdrop behind mobile sidebar */
+.sidebar-backdrop {
+    display: none;
+}
+
+/* Prevent grid columns from forcing overflow */
+.stats-grid {
+    grid-template-columns:
+        repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+.table-header,
+.table-row {
+    min-width: 850px;
+}
+
+.data-panel {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+/* Tablet */
+@media (max-width: 900px) {
+    .content-body {
+        padding: 22px;
+    }
+
+    .top-header {
+        padding: 0 20px;
+    }
+
+    .stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+    }
+}
+
+/* Mobile navigation */
+@media (max-width: 760px) {
+    body {
+        display: flex;
+        width: 100%;
+        height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
+    }
+
+    .sidebar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: 260px;
+        min-width: 260px;
+        height: 100vh;
+        height: 100dvh;
+        z-index: 2001;
+        transform: translateX(-105%);
+        visibility: hidden;
+        box-shadow: none;
+        overflow-y: auto;
+        padding-top: 20px;
+    }
+
+    .sidebar.open {
+        transform: translateX(0);
+        visibility: visible;
+        box-shadow: 15px 0 45px rgba(0, 0, 0, 0.5);
+    }
+
+    .sidebar-backdrop {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        background: rgba(0, 0, 0, 0.65);
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity 0.25s ease, visibility 0.25s ease;
+    }
+
+    .sidebar-backdrop.active {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+    }
+
+    .sidebar-toggle {
+        display: inline-flex;
+    }
+
+    .main-content {
+        width: 100%;
+        max-width: 100%;
+        min-width: 0;
+        height: 100vh;
+        height: 100dvh;
+        flex: 1 1 100%;
+        overflow: hidden;
+    }
+
+    .top-header {
+        min-height: 64px;
+        height: auto;
+        flex: 0 0 auto;
+        padding: 10px 12px;
+        gap: 10px;
+        flex-wrap: wrap;
+    }
+
+    .search-bar {
+        flex: 1 1 180px;
+        width: auto;
+        min-width: 0;
+        padding: 10px 12px;
+    }
+
+    .header-actions {
+        gap: 15px;
+    }
+
+    .content-body {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 16px 12px;
+    }
+
+    .page-title {
+        font-size: 1.35rem;
+        margin-bottom: 18px;
+    }
+
+    .stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 20px;
+    }
+
+    .stat-card {
+        padding: 15px;
+        gap: 8px;
+    }
+
+    .stat-card .value {
+        font-size: 1.8rem;
+    }
+
+    .panel-header {
+        padding: 15px;
+    }
+
+    /* Remote session modal */
+    .modal-overlay {
+        width: 100%;
+        height: 100%;
+        height: 100dvh;
+        padding: 0;
+    }
+
+    .session-container {
+        width: 100%;
+        height: 100%;
+        height: 100dvh;
+        max-height: 100dvh;
+        border-radius: 0;
+    }
+
+    .session-toolbar {
+        height: auto;
+        min-height: 50px;
+        padding: 8px 10px;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+
+    .session-title {
+        min-width: 0;
+        flex: 1 1 100%;
+    }
+
+    .session-actions {
+        width: 100%;
+        flex-wrap: wrap;
+        gap: 7px;
+    }
+
+    .tool-btn {
+        min-height: 38px;
+        width: 38px;
+        height: 38px;
+    }
+
+    .tool-btn.end-session {
+        width: auto;
+        min-height: 38px;
+    }
+
+    .video-screen {
+        flex: 1;
+        min-height: 0;
+        width: 100%;
+    }
+}
+
+/* Very small phones */
+@media (max-width: 380px) {
+    .content-body {
+        padding: 12px 8px;
+    }
+
+    .stat-card {
+        padding: 11px;
+    }
+
+    .stat-card .title {
+        font-size: 0.68rem;
+        letter-spacing: 0.5px;
+    }
+
+    .stat-card .value {
+        font-size: 1.5rem;
+    }
+
+    .session-actions {
+        gap: 5px;
+    }
+}
+
  </style>
 </head>
 <body>
@@ -2490,12 +2761,21 @@ const adminHTML = `
 </button>
  </div>
  </aside>
+ <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 
  <!-- Main Content -->
  <main class="main-content">
 
  <!-- Header -->
  <header class="top-header">
+ <button
+    type="button"
+    class="sidebar-toggle"
+    id="sidebarToggle"
+    aria-label="Toggle navigation"
+    aria-expanded="false">
+    <i class="fa-solid fa-bars"></i>
+</button>
  <div class="search-bar">
  <i class="fa-solid fa-magnifying-glass"></i>
  <input type="text" placeholder="Search connected machines..." id="searchInput" onkeyup="filterTable()">
@@ -2635,6 +2915,59 @@ const adminHTML = `
 </div>
 
 <script>
+
+(() => {
+    const sidebar = document.querySelector('.sidebar');
+    const toggle = document.getElementById('sidebarToggle');
+    const backdrop = document.getElementById('sidebarBackdrop');
+
+    if (!sidebar || !toggle || !backdrop) return;
+
+    function openSidebar() {
+        sidebar.classList.add('open');
+        backdrop.classList.add('active');
+        toggle.setAttribute('aria-expanded', 'true');
+        document.body.classList.add('sidebar-open');
+    }
+
+    function closeSidebar() {
+        sidebar.classList.remove('open');
+        backdrop.classList.remove('active');
+        toggle.setAttribute('aria-expanded', 'false');
+        document.body.classList.remove('sidebar-open');
+    }
+
+    toggle.addEventListener('click', () => {
+        if (sidebar.classList.contains('open')) {
+            closeSidebar();
+        } else {
+            openSidebar();
+        }
+    });
+
+    backdrop.addEventListener('click', closeSidebar);
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            closeSidebar();
+        }
+    });
+
+    sidebar.querySelectorAll('.nav-item').forEach(item => {
+        item.addEventListener('click', () => {
+            if (window.innerWidth <= 760) {
+                closeSidebar();
+            }
+        });
+    });
+
+    window.addEventListener('resize', () => {
+        if (window.innerWidth > 760) {
+            closeSidebar();
+        }
+    });
+})();
+
     // --- FULL SCREEN LOGIC ---
     function toggleFullScreen() {
         const container = document.getElementById('videoScreenContainer');
